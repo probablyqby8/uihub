@@ -837,7 +837,7 @@ local function MakeDraggable(handle, target, onStart, clampFull, canStart)
     handle.InputBegan:Connect(function(input)
         if Library.Unloaded then return end
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            if canStart and not canStart(input.Position) then return end
+            if canStart and not canStart(input) then return end
             dragging = true
             dragStart = input.Position
             startPos = target.Position
@@ -1054,6 +1054,46 @@ function Library:CreateWindow(opts)
         Parent = gui,
     })
 
+    -- Full-screen click catcher placed behind active popups (ZIndex 68 < popup ZIndex 70).
+    -- Eliminates fragile GetMouseLocation() vs AbsolutePosition / GuiInset hit-testing bugs.
+    local popupBackdrop = Create("TextButton", {
+        Name = "PopupBackdrop",
+        Visible = false,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Text = "",
+        AutoButtonColor = false,
+        Active = true,
+        ZIndex = 68,
+        Parent = overlayLayer,
+    })
+
+    local function GetOverlaySize()
+        local sz = overlayLayer.AbsoluteSize
+        if sz.X > 0 and sz.Y > 0 then return sz end
+        return GetViewportSize()
+    end
+
+    -- Converts any GuiObject's AbsolutePosition into overlayLayer's local offset coordinates,
+    -- cancelling out any GuiService:GetGuiInset() / ScreenInsets shift (36px / 58px top bar).
+    local function GetOverlayPos(obj)
+        return obj.AbsolutePosition - overlayLayer.AbsolutePosition
+    end
+
+    local function GetPointerInOverlay(input)
+        if input and input.UserInputType == Enum.UserInputType.Touch then
+            return Vector2.new(input.Position.X, input.Position.Y) - overlayLayer.AbsolutePosition
+        end
+        return UserInputService:GetMouseLocation()
+    end
+
+    local function IsPointInOverlay(guiObj, pt)
+        if not guiObj or not guiObj.Visible then return false end
+        local p = GetOverlayPos(guiObj)
+        local s = guiObj.AbsoluteSize
+        return pt.X >= p.X and pt.X <= (p.X + s.X) and pt.Y >= p.Y and pt.Y <= (p.Y + s.Y)
+    end
+
     -- Main Window (crisp Linoria double border + soft layered shadow)
     local main, mainInner = MakeDoubleBox({
         Name = "MainWindow",
@@ -1100,12 +1140,36 @@ function Library:CreateWindow(opts)
     local openPopupClose = nil
     local ttOuter = nil
     local function CloseOpenPopup()
+        popupBackdrop.Visible = false
         if openPopupClose then
             local fn = openPopupClose
             openPopupClose = nil
             fn()
         end
+        Library._activePopupFrame = nil
+        Library._activePopupId = nil
+        Library._activePopupOwner = nil
     end
+
+    local function RegisterOpenPopup(popup, id, owner, cleanupFn)
+        popup.Active = true
+        Library._activePopupFrame = popup
+        Library._activePopupId = id
+        Library._activePopupOwner = owner
+        popupBackdrop.Visible = true
+        openPopupClose = function()
+            if cleanupFn then cleanupFn() end
+            if popup and popup.Parent then popup:Destroy() end
+        end
+    end
+
+    popupBackdrop.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.MouseButton2
+            or input.UserInputType == Enum.UserInputType.Touch then
+            CloseOpenPopup()
+        end
+    end)
 
     -- Header Container
     local headerActions
@@ -1122,8 +1186,8 @@ function Library:CreateWindow(opts)
     MakeDraggable(header, main, function()
         CloseOpenPopup()
         if ttOuter then ttOuter.Visible = false end
-    end, false, function(pos)
-        return not IsPointInGui(headerActions, pos)
+    end, false, function(input)
+        return not IsPointInOverlay(headerActions, GetPointerInOverlay(input))
     end)
 
     local bannerImg = Create("ImageLabel", {
@@ -2091,7 +2155,7 @@ function Library:CreateWindow(opts)
                 local function PlaceTooltip()
                     if tooltipToken ~= token or Library.Unloaded or not ttOuter.Visible then return end
                     local mPos = UserInputService:GetMouseLocation()
-                    local vp = GetViewportSize()
+                    local vp = GetOverlaySize()
                     local sz = ttOuter.AbsoluteSize
                     ttOuter.Position = UDim2.fromOffset(
                         math.clamp(mPos.X + 14, 6, math.max(6, vp.X - sz.X - 6)),
@@ -2113,21 +2177,6 @@ function Library:CreateWindow(opts)
     --//=======================================================================
 
     Connect(UserInputService.InputBegan, function(input, gpe)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.MouseButton2
-            or input.UserInputType == Enum.UserInputType.Touch then
-            if openPopupClose and Library._activePopupFrame then
-                local pos = (input.UserInputType == Enum.UserInputType.Touch)
-                    and input.Position
-                    or UserInputService:GetMouseLocation()
-                local insidePopup = IsPointInGui(Library._activePopupFrame, pos)
-                local insideOwner = IsPointInGui(Library._activePopupOwner, pos)
-                if not insidePopup and not insideOwner then
-                    CloseOpenPopup()
-                end
-            end
-        end
-
         if Library._listeningKey then return end
 
         if input.UserInputType == Enum.UserInputType.Keyboard then
@@ -2974,14 +3023,15 @@ function Library:CreateWindow(opts)
                     }, "Accent", "Background")
                     AttachShadow(popup, 70)
 
-                    local vp = GetViewportSize()
-                    local abs = swOuter.AbsolutePosition
+                    local vp = GetOverlaySize()
+                    local abs = GetOverlayPos(swOuter)
                     local px = math.clamp(abs.X - popW + swOuter.AbsoluteSize.X, 6, math.max(6, vp.X - popW - 6))
-                    local py = abs.Y + 18
+                    local py = abs.Y + swOuter.AbsoluteSize.Y + 4
                     if py + popH > vp.Y - 6 then
                         py = math.max(6, abs.Y - popH - 4)
                     end
                     popup.Position = UDim2.fromOffset(px, py)
+                    popInner.Active = true
 
                     local topLine = Create("Frame", {
                         Size = UDim2.new(1, 0, 0, 2),
@@ -3306,20 +3356,21 @@ function Library:CreateWindow(opts)
                     activePopupSync = SyncVisuals
 
                     local dragTarget = nil
-                    local function ApplyDrag(pos)
+                    local function ApplyDrag(input)
+                        local pos = GetPointerInOverlay(input)
                         if dragTarget == "sv" then
-                            local p = svBase.AbsolutePosition
+                            local p = GetOverlayPos(svBase)
                             local sz = svBase.AbsoluteSize
                             s = math.clamp((pos.X - p.X) / math.max(sz.X, 1), 0, 1)
                             v = 1 - math.clamp((pos.Y - p.Y) / math.max(sz.Y, 1), 0, 1)
                             obj:SetValue(Color3.fromHSV(h, s, v), curAlpha)
                         elseif dragTarget == "hue" then
-                            local p = hueBar.AbsolutePosition
+                            local p = GetOverlayPos(hueBar)
                             local sz = hueBar.AbsoluteSize
                             h = math.clamp((pos.Y - p.Y) / math.max(sz.Y, 1), 0, 0.999)
                             obj:SetValue(Color3.fromHSV(h, s, v), curAlpha)
                         elseif dragTarget == "alpha" then
-                            local p = alphaBar.AbsolutePosition
+                            local p = GetOverlayPos(alphaBar)
                             local sz = alphaBar.AbsoluteSize
                             curAlpha = 1 - math.clamp((pos.X - p.X) / math.max(sz.X, 1), 0, 1)
                             obj:SetValue(Color3.fromHSV(h, s, v), curAlpha)
@@ -3330,7 +3381,7 @@ function Library:CreateWindow(opts)
                         btnHit.InputBegan:Connect(function(input)
                             if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                                 dragTarget = kind
-                                ApplyDrag(input.Position)
+                                ApplyDrag(input)
                             end
                         end)
                     end
@@ -3340,7 +3391,7 @@ function Library:CreateWindow(opts)
 
                     local moveConn = UserInputService.InputChanged:Connect(function(input)
                         if dragTarget and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-                            ApplyDrag(input.Position)
+                            ApplyDrag(input)
                         end
                     end)
                     local upConn = UserInputService.InputEnded:Connect(function(input)
@@ -3365,18 +3416,11 @@ function Library:CreateWindow(opts)
                         SyncVisuals()
                     end)
 
-                    Library._activePopupFrame = popup
-                    Library._activePopupId = "cp_" .. id
-                    Library._activePopupOwner = swOuter
-                    openPopupClose = function()
+                    RegisterOpenPopup(popup, "cp_" .. id, swOuter, function()
                         activePopupSync = nil
                         if moveConn.Connected then moveConn:Disconnect() end
                         if upConn.Connected then upConn:Disconnect() end
-                        Library._activePopupFrame = nil
-                        Library._activePopupId = nil
-                        Library._activePopupOwner = nil
-                        if popup and popup.Parent then popup:Destroy() end
-                    end
+                    end)
                 end)
 
                 Library.Options[id] = obj
@@ -3544,6 +3588,7 @@ function Library:CreateWindow(opts)
                         return
                     end
                     CloseOpenPopup()
+                    ttOuter.Visible = false
 
                     local popW, popH = 78, 64
                     local popup, popInner = MakeDoubleBox({
@@ -3552,6 +3597,7 @@ function Library:CreateWindow(opts)
                         Parent = overlayLayer,
                     }, "Accent", "Background")
                     AttachShadow(popup, 70)
+                    popInner.Active = true
 
                     Create("UIListLayout", {
                         SortOrder = Enum.SortOrder.LayoutOrder,
@@ -3566,10 +3612,10 @@ function Library:CreateWindow(opts)
                         Parent = popInner,
                     })
 
-                    local vp = GetViewportSize()
-                    local abs = badgeOuter.AbsolutePosition
+                    local vp = GetOverlaySize()
+                    local abs = GetOverlayPos(badgeOuter)
                     local px = math.clamp(abs.X, 6, math.max(6, vp.X - popW - 6))
-                    local py = abs.Y + 18
+                    local py = abs.Y + badgeOuter.AbsoluteSize.Y + 3
                     if py + popH > vp.Y - 6 then
                         py = math.max(6, abs.Y - popH - 4)
                     end
@@ -3609,15 +3655,7 @@ function Library:CreateWindow(opts)
                         end)
                     end
 
-                    Library._activePopupFrame = popup
-                    Library._activePopupId = "km_" .. id
-                    Library._activePopupOwner = badgeOuter
-                    openPopupClose = function()
-                        Library._activePopupFrame = nil
-                        Library._activePopupId = nil
-                        Library._activePopupOwner = nil
-                        if popup and popup.Parent then popup:Destroy() end
-                    end
+                    RegisterOpenPopup(popup, "km_" .. id, badgeOuter)
                 end)
 
                 Connect(UserInputService.InputBegan, function(input, gpe)
@@ -4053,10 +4091,11 @@ function Library:CreateWindow(opts)
                 end
                 if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                     dragging = true
-                    dragStartX = input.Position.X
-                    local absX = barInner.AbsolutePosition.X
+                    local ptrX = GetPointerInOverlay(input).X
+                    dragStartX = ptrX
+                    local absX = GetOverlayPos(barInner).X
                     local absW = math.max(barInner.AbsoluteSize.X, 1)
-                    local pct = math.clamp((input.Position.X - absX) / absW, 0, 1)
+                    local pct = math.clamp((ptrX - absX) / absW, 0, 1)
                     dragStartVal = minVal + (maxVal - minVal) * pct
                     obj:SetValue(dragStartVal)
                     local ec
@@ -4081,17 +4120,18 @@ function Library:CreateWindow(opts)
 
             Connect(UserInputService.InputChanged, function(input)
                 if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                    local ptrX = GetPointerInOverlay(input).X
                     local absW = math.max(barInner.AbsoluteSize.X, 1)
                     local shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
                     if shift then
                         -- Fine precision drag (0.2x sensitivity)
-                        local dx = (input.Position.X - dragStartX) / absW
+                        local dx = (ptrX - dragStartX) / absW
                         obj:SetValue(dragStartVal + dx * (maxVal - minVal) * 0.2)
                     else
-                        local absX = barInner.AbsolutePosition.X
-                        local pct = math.clamp((input.Position.X - absX) / absW, 0, 1)
+                        local absX = GetOverlayPos(barInner).X
+                        local pct = math.clamp((ptrX - absX) / absW, 0, 1)
                         local nv = minVal + (maxVal - minVal) * pct
-                        dragStartX = input.Position.X
+                        dragStartX = ptrX
                         dragStartVal = nv
                         obj:SetValue(nv)
                     end
@@ -4310,26 +4350,28 @@ function Library:CreateWindow(opts)
                 CloseOpenPopup()
                 ttOuter.Visible = false
 
+                local vp = GetOverlaySize()
                 local showSearch = dOpts.Searchable == true or (dOpts.Searchable ~= false and #values >= 8)
                 local topExtra = (showSearch and 24 or 0) + (multi and 20 or 0)
                 local visibleRows = math.clamp(#values, 1, 8)
-                local listH = topExtra + visibleRows * 21 + 8
+                local listH = math.min(topExtra + visibleRows * 21 + 8, math.max(60, vp.Y - 16))
+                local popW = math.max(ddOuter.AbsoluteSize.X, 80)
 
                 local popup, popInner = MakeDoubleBox({
-                    Size = UDim2.fromOffset(ddOuter.AbsoluteSize.X, listH),
+                    Size = UDim2.fromOffset(popW, listH),
                     ZIndex = 70,
                     Parent = overlayLayer,
                 }, "Accent", "Background")
                 AttachShadow(popup, 70)
+                popInner.Active = true
 
-                local abs = ddOuter.AbsolutePosition
-                local vp = GetViewportSize()
+                local abs = GetOverlayPos(ddOuter)
                 local yPos = abs.Y + ddOuter.AbsoluteSize.Y + 2
                 if yPos + listH > vp.Y - 8 then
                     yPos = math.max(8, abs.Y - listH - 2)
                 end
                 popup.Position = UDim2.fromOffset(
-                    math.clamp(abs.X, 6, math.max(6, vp.X - ddOuter.AbsoluteSize.X - 6)),
+                    math.clamp(abs.X, 6, math.max(6, vp.X - popW - 6)),
                     yPos
                 )
                 ddOuter.BackgroundColor3 = Library.Theme.Accent
@@ -4415,6 +4457,23 @@ function Library:CreateWindow(opts)
                     RegisterTheme(clearBtn, "TextColor3", "MutedText")
                     RegisterFont(clearBtn, false)
 
+                    allBtn.MouseEnter:Connect(function()
+                        allBtn.BackgroundColor3 = Library.Theme.ElementHover
+                        allBtn.TextColor3 = Library.Theme.Text
+                    end)
+                    allBtn.MouseLeave:Connect(function()
+                        allBtn.BackgroundColor3 = Library.Theme.Element
+                        allBtn.TextColor3 = Library.Theme.MutedText
+                    end)
+                    clearBtn.MouseEnter:Connect(function()
+                        clearBtn.BackgroundColor3 = Library.Theme.ElementHover
+                        clearBtn.TextColor3 = Library.Theme.Text
+                    end)
+                    clearBtn.MouseLeave:Connect(function()
+                        clearBtn.BackgroundColor3 = Library.Theme.Element
+                        clearBtn.TextColor3 = Library.Theme.MutedText
+                    end)
+
                     allBtn.MouseButton1Click:Connect(function()
                         local nextSel = {}
                         for _, v in ipairs(values) do nextSel[v] = true end
@@ -4433,7 +4492,9 @@ function Library:CreateWindow(opts)
                     Position = UDim2.fromOffset(0, cursorY),
                     BackgroundTransparency = 1,
                     BorderSizePixel = 0,
-                    ScrollBarThickness = 2,
+                    ScrollBarThickness = 3,
+                    ScrollBarImageTransparency = 0.15,
+                    ScrollingEnabled = (#values > visibleRows),
                     AutomaticCanvasSize = Enum.AutomaticSize.Y,
                     CanvasSize = UDim2.fromOffset(0, 0),
                     ZIndex = 71,
@@ -4553,29 +4614,34 @@ function Library:CreateWindow(opts)
                 if filterBox then
                     filterBox:GetPropertyChangedSignal("Text"):Connect(function()
                         local q = string.lower(filterBox.Text)
-                        local anyShown = false
+                        local shownCount = 0
                         for _, w in ipairs(itemWidgets) do
                             local show = (q == "") or (string.find(w.Key, q, 1, true) ~= nil)
                             w.Row.Visible = show
-                            if show then anyShown = true end
+                            if show then shownCount += 1 end
                         end
                         emptyLbl.Text = (#values == 0) and "No options" or "No matches"
-                        emptyLbl.Visible = not anyShown
+                        emptyLbl.Visible = (shownCount == 0)
+                        scroll.ScrollingEnabled = (shownCount > visibleRows)
                         scroll.CanvasPosition = Vector2.zero
+                    end)
+                    filterBox.FocusLost:Connect(function(enterPressed)
+                        if not enterPressed or multi then return end
+                        local q = string.lower(filterBox.Text)
+                        for _, w in ipairs(itemWidgets) do
+                            if (q == "") or (string.find(w.Key, q, 1, true) ~= nil) then
+                                obj:SetValue(w.Value)
+                                CloseOpenPopup()
+                                return
+                            end
+                        end
                     end)
                 end
 
-                Library._activePopupFrame = popup
-                Library._activePopupId = "dd_" .. id
-                Library._activePopupOwner = ddOuter
-                openPopupClose = function()
+                RegisterOpenPopup(popup, "dd_" .. id, ddOuter, function()
                     ddOuter.BackgroundColor3 = Library.Theme.Border
                     chevron:SetDirection("down")
-                    Library._activePopupFrame = nil
-                    Library._activePopupId = nil
-                    Library._activePopupOwner = nil
-                    if popup and popup.Parent then popup:Destroy() end
-                end
+                end)
             end)
 
             Library.Options[id] = obj
@@ -5372,6 +5438,7 @@ function Library:CreateWindow(opts)
 
             if collapsible then
                 headerBar.MouseButton1Click:Connect(function()
+                    CloseOpenPopup()
                     collapsed = not collapsed
                     groupCtx.RestoreCollapse()
                 end)
@@ -5545,6 +5612,9 @@ function Library:CreateWindow(opts)
                 ResizeButtons()
 
                 local function SelectSub()
+                    if Tabbox._active ~= entry then
+                        CloseOpenPopup()
+                    end
                     if Tabbox._active then
                         Tabbox._active.Body.Visible = false
                         Tabbox._active.Line.Visible = true
