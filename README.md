@@ -132,7 +132,9 @@ local Library = {
     MonoFont = Enum.Font.Code,
     FontPresets = { "Code", "RobotoMono", "GothamMedium", "SourceSansSemibold", "Ubuntu" },
     ToggleKey = Enum.KeyCode.RightShift,
-    DefaultLogo = "rbxassetid://84857982263402",
+    DefaultLogo = (LocalPlayer and LocalPlayer.UserId and LocalPlayer.UserId > 0)
+        and string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", LocalPlayer.UserId)
+        or "rbxassetid://84857982263402",
     DefaultBanner = "rbxassetid://81430072400247",
     Unloaded = false,
     _conns = {},
@@ -140,6 +142,8 @@ local Library = {
     _memoryAutoload = {},
     _activePopupFrame = nil,
     _activePopupId = nil,
+    _activePopupOwner = nil,
+    _customMono = false,
     _listeningKey = false,
     _imageTokens = {},
     _windowState = nil,
@@ -208,12 +212,26 @@ local function FormatNumber(val, decimals)
     return string.format("%." .. decimals .. "f", r)
 end
 
+local WINDOWS_RESERVED_NAMES = {
+    CON = true, PRN = true, AUX = true, NUL = true,
+    COM1 = true, COM2 = true, COM3 = true, COM4 = true, COM5 = true, COM6 = true, COM7 = true, COM8 = true, COM9 = true,
+    LPT1 = true, LPT2 = true, LPT3 = true, LPT4 = true, LPT5 = true, LPT6 = true, LPT7 = true, LPT8 = true, LPT9 = true,
+}
+
 local function SanitizeFileName(name)
     if type(name) ~= "string" then return "" end
     local s = string.gsub(name, "^%s*(.-)%s*$", "%1")
     s = string.gsub(s, '[<>:"/\\|%?%*]', "")
     s = string.gsub(s, "%.%.", "")
+    s = string.gsub(s, "[%.%s]+$", "")
+    s = string.gsub(s, "^%.+", "")
     s = string.sub(s, 1, 48)
+    s = string.gsub(s, "[%.%s]+$", "")
+    if s == "" then return "" end
+    local base = string.upper(string.match(s, "^([^%.]+)") or s)
+    if WINDOWS_RESERVED_NAMES[base] then
+        s = "_" .. s
+    end
     return s
 end
 
@@ -388,19 +406,30 @@ local function AttachShadow(target, baseZ)
 
     Sync()
     task.defer(Sync)
+    local shadowConns = {}
+    local function RemoveConn(conn)
+        for i = #Library._conns, 1, -1 do
+            if Library._conns[i] == conn then
+                table.remove(Library._conns, i)
+                break
+            end
+        end
+    end
     local c1 = target:GetPropertyChangedSignal("AbsolutePosition"):Connect(Sync)
     local c2 = target:GetPropertyChangedSignal("AbsoluteSize"):Connect(Sync)
     local c3 = target:GetPropertyChangedSignal("Visible"):Connect(Sync)
-    local c4 = target.Destroying:Connect(function()
-        if c1.Connected then c1:Disconnect() end
-        if c2.Connected then c2:Disconnect() end
-        if c3.Connected then c3:Disconnect() end
+    local c4
+    c4 = target.Destroying:Connect(function()
+        for _, c in ipairs(shadowConns) do
+            if c.Connected then c:Disconnect() end
+            RemoveConn(c)
+        end
         if holder and holder.Parent then holder:Destroy() end
     end)
-    table.insert(Library._conns, c1)
-    table.insert(Library._conns, c2)
-    table.insert(Library._conns, c3)
-    table.insert(Library._conns, c4)
+    shadowConns = { c1, c2, c3, c4 }
+    for _, c in ipairs(shadowConns) do
+        table.insert(Library._conns, c)
+    end
     return holder
 end
 
@@ -684,6 +713,19 @@ local function GetContrastInk(bg)
     return luma > 0.52 and Color3.fromRGB(16, 16, 18) or Color3.fromRGB(248, 248, 250)
 end
 
+local function DeriveAccentShades(accent)
+    return accent:Lerp(Color3.new(1, 1, 1), 0.46), accent:Lerp(Color3.new(0, 0, 0), 0.28)
+end
+
+function Library:SetAccent(col)
+    if typeof(col) ~= "Color3" then return end
+    local sec, dark = DeriveAccentShades(col)
+    self.Theme.Accent = col
+    self.Theme.AccentSecondary = sec
+    self.Theme.AccentDark = dark
+    self:ApplyTheme(self.Theme)
+end
+
 function Library:ApplyTheme(themeOrName)
     local src = themeOrName
     if type(themeOrName) == "string" then
@@ -695,8 +737,15 @@ function Library:ApplyTheme(themeOrName)
         end
     end
     if type(src) ~= "table" then return end
-    for k, v in pairs(src) do
-        self.Theme[k] = v
+    if src ~= self.Theme then
+        for k, v in pairs(src) do
+            self.Theme[k] = v
+        end
+        if typeof(src.Accent) == "Color3" then
+            local sec, dark = DeriveAccentShades(src.Accent)
+            if src.AccentSecondary == nil then self.Theme.AccentSecondary = sec end
+            if src.AccentDark == nil then self.Theme.AccentDark = dark end
+        end
     end
     for i = #self.Registry, 1, -1 do
         local entry = self.Registry[i]
@@ -726,7 +775,7 @@ function Library:ApplyTheme(themeOrName)
     if self._onThemeChange then self._onThemeChange() end
 end
 
-function Library:ApplyFont(fontNameOrEnum)
+function Library:ApplyFont(fontNameOrEnum, alsoMono)
     local enumVal = nil
     if typeof(fontNameOrEnum) == "EnumItem" and fontNameOrEnum.EnumType == Enum.Font then
         enumVal = fontNameOrEnum
@@ -740,7 +789,9 @@ function Library:ApplyFont(fontNameOrEnum)
     end
     if not enumVal then return end
     self.Font = enumVal
-    self.MonoFont = enumVal
+    if alsoMono == true or (alsoMono == nil and not self._customMono) then
+        self.MonoFont = enumVal
+    end
     for i = #self.FontRegistry, 1, -1 do
         local entry = self.FontRegistry[i]
         if entry.Inst and entry.Inst.Parent then
@@ -793,7 +844,7 @@ local function MakeDraggable(handle, target, onStart, clampFull, canStart)
             if onStart then onStart() end
             local endConn
             endConn = input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
+                if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
                     dragging = false
                     if endConn then endConn:Disconnect() end
                 end
@@ -938,15 +989,48 @@ end
 --// Window Constructor
 --//===========================================================================
 
+local function GetMinWindowSize(vp)
+    return math.min(460, math.max(260, vp.X - 16)), math.min(360, math.max(220, vp.Y - 16))
+end
+
+local function ParseColorTable(tbl)
+    if type(tbl) ~= "table" then return nil end
+    local r, g, b = tonumber(tbl.r), tonumber(tbl.g), tonumber(tbl.b)
+    if not r or not g or not b then return nil end
+    return Color3.new(math.clamp(r, 0, 1), math.clamp(g, 0, 1), math.clamp(b, 0, 1))
+end
+
+local function SanitizeNumeric(raw)
+    local filtered = string.gsub(tostring(raw or ""), "[^%d%.%-]", "")
+    local out = {}
+    local hasDot = false
+    for idx = 1, #filtered do
+        local ch = string.sub(filtered, idx, idx)
+        if ch == "-" then
+            if #out == 0 then out[#out + 1] = ch end
+        elseif ch == "." then
+            if not hasDot then
+                hasDot = true
+                out[#out + 1] = ch
+            end
+        else
+            out[#out + 1] = ch
+        end
+    end
+    return table.concat(out)
+end
+
 function Library:CreateWindow(opts)
     opts = opts or {}
     self.Unloaded = false
     self._listeningKey = false
+    self._customMono = opts.MonoFont ~= nil
 
     local vpInit = GetViewportSize()
+    local minW, minH = GetMinWindowSize(vpInit)
     local reqSize = opts.Size or UDim2.fromOffset(620, 530)
-    local startW = math.clamp(reqSize.X.Offset > 0 and reqSize.X.Offset or 620, 460, math.max(460, vpInit.X - 24))
-    local startH = math.clamp(reqSize.Y.Offset > 0 and reqSize.Y.Offset or 530, 360, math.max(360, vpInit.Y - 24))
+    local startW = math.clamp(reqSize.X.Offset > 0 and reqSize.X.Offset or 620, minW, math.max(minW, vpInit.X - 24))
+    local startH = math.clamp(reqSize.Y.Offset > 0 and reqSize.Y.Offset or 530, minH, math.max(minH, vpInit.Y - 24))
 
     if opts.Font then self:ApplyFont(opts.Font) end
     if opts.MonoFont then self.MonoFont = opts.MonoFont end
@@ -998,6 +1082,7 @@ function Library:CreateWindow(opts)
     local hasLogo = NormalizeAsset(logoAsset) ~= nil
     local bannerEnabled = hasBanner
     local minimized = false
+    local currentWidth = startW
     local expandedHeight = startH
     local notifiedHideOnce = false
     local searchOpen = false
@@ -1013,6 +1098,7 @@ function Library:CreateWindow(opts)
 
     -- Active Popup Management (forward declared so drag/resize/hide can close popups)
     local openPopupClose = nil
+    local ttOuter = nil
     local function CloseOpenPopup()
         if openPopupClose then
             local fn = openPopupClose
@@ -1033,7 +1119,10 @@ function Library:CreateWindow(opts)
         Parent = mainInner,
     })
     RegisterTheme(header, "BackgroundColor3", "SurfaceAlt")
-    MakeDraggable(header, main, CloseOpenPopup, false, function(pos)
+    MakeDraggable(header, main, function()
+        CloseOpenPopup()
+        if ttOuter then ttOuter.Visible = false end
+    end, false, function(pos)
         return not IsPointInGui(headerActions, pos)
     end)
 
@@ -1117,11 +1206,13 @@ function Library:CreateWindow(opts)
     if hasLogo then LoadAssetImage(headerLogo, logoAsset, 150) end
 
     -- Title Stack
+    local initTextX = hasLogo and (bannerEnabled and 62 or 37) or 12
     local titleStack = Create("Frame", {
-        Size = UDim2.new(1, -165, 0, 38),
-        Position = UDim2.new(0, hasLogo and (bannerEnabled and 62 or 37) or 12, 0.5, 0),
+        Size = UDim2.new(1, -(initTextX + 90), 0, 38),
+        Position = UDim2.new(0, initTextX, 0.5, 0),
         AnchorPoint = Vector2.new(0, 0.5),
         BackgroundTransparency = 1,
+        ClipsDescendants = true,
         ZIndex = 6,
         Parent = header,
     })
@@ -1130,6 +1221,7 @@ function Library:CreateWindow(opts)
         Size = UDim2.new(1, 0, 0, 20),
         Position = UDim2.fromOffset(0, bannerEnabled and 1 or 9),
         BackgroundTransparency = 1,
+        ClipsDescendants = true,
         ZIndex = 6,
         Parent = titleStack,
     }, {
@@ -1423,6 +1515,7 @@ function Library:CreateWindow(opts)
         logoFrame.Size = bannerEnabled and UDim2.fromOffset(40, 40) or UDim2.fromOffset(22, 22)
         logoFrame.Position = bannerEnabled and UDim2.fromOffset(12, 11) or UDim2.fromOffset(8, 6)
         local textX = hasLogo and (bannerEnabled and 62 or 37) or 12
+        titleStack.Size = UDim2.new(1, -(textX + 90), 0, 38)
         titleStack.Position = UDim2.new(0, textX, 0.5, 0)
         titleRow.Position = UDim2.fromOffset(0, bannerEnabled and 1 or 9)
         titleLabel.TextSize = bannerEnabled and 16 or 14
@@ -1434,7 +1527,7 @@ function Library:CreateWindow(opts)
             innerShell.Visible = false
             searchOuter.Visible = false
             footer.Visible = false
-            main.Size = UDim2.fromOffset(main.AbsoluteSize.X, hh + 4)
+            main.Size = UDim2.fromOffset(currentWidth, hh + 4)
         else
             innerShell.Visible = true
             footer.Visible = true
@@ -1446,7 +1539,7 @@ function Library:CreateWindow(opts)
             end
             innerShell.Position = UDim2.fromOffset(6, topOffset)
             innerShell.Size = UDim2.new(1, -12, 1, -(topOffset + FOOTER_H + 6))
-            main.Size = UDim2.fromOffset(main.AbsoluteSize.X, expandedHeight)
+            main.Size = UDim2.fromOffset(currentWidth, expandedHeight)
         end
     end
 
@@ -1457,12 +1550,13 @@ function Library:CreateWindow(opts)
             if minimized then return end
             if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                 CloseOpenPopup()
+                ttOuter.Visible = false
                 resizing = true
                 startMouse = input.Position
                 startSize = main.AbsoluteSize
                 local ec
                 ec = input.Changed:Connect(function()
-                    if input.UserInputState == Enum.UserInputState.End then
+                    if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
                         resizing = false
                         if ec then ec:Disconnect() end
                     end
@@ -1472,11 +1566,13 @@ function Library:CreateWindow(opts)
         Connect(UserInputService.InputChanged, function(input)
             if resizing and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
                 local vp = GetViewportSize()
+                local minW, minH = GetMinWindowSize(vp)
                 local delta = input.Position - startMouse
-                local nw = math.clamp(startSize.X + delta.X, 460, math.max(460, vp.X - 16))
-                local nh = math.clamp(startSize.Y + delta.Y, 360, math.max(360, vp.Y - 16))
+                local nw = math.clamp(startSize.X + delta.X, minW, math.max(minW, vp.X - 16))
+                local nh = math.clamp(startSize.Y + delta.Y, minH, math.max(minH, vp.Y - 16))
+                currentWidth = math.floor(nw + 0.5)
                 expandedHeight = math.floor(nh + 0.5)
-                main.Size = UDim2.fromOffset(math.floor(nw + 0.5), expandedHeight)
+                main.Size = UDim2.fromOffset(currentWidth, expandedHeight)
             end
         end)
     end
@@ -1526,7 +1622,11 @@ function Library:CreateWindow(opts)
                 grp.Outer.Visible = true
                 grp:RestoreCollapse()
             elseif grp.KeepVisibleOnSearch then
-                grp.Outer.Visible = false
+                local hasHits = (groupMatchCount[grp] or 0) > 0
+                grp.Outer.Visible = hasHits
+                if hasHits and grp.FocusSearchMatch then
+                    grp.FocusSearchMatch()
+                end
             else
                 local hasHits = (groupMatchCount[grp] or 0) > 0
                 grp.Outer.Visible = hasHits
@@ -1546,10 +1646,17 @@ function Library:CreateWindow(opts)
         end
         ReflowChrome()
         if searchOpen then
-            searchInput:CaptureFocus()
+            task.defer(function()
+                if searchOpen and not Library.Unloaded and searchInput.Parent then
+                    searchInput:CaptureFocus()
+                end
+            end)
         else
-            searchInput.Text = ""
-            ApplySearchFilter()
+            if searchInput.Text ~= "" then
+                searchInput.Text = ""
+            else
+                ApplySearchFilter()
+            end
         end
     end
 
@@ -1577,6 +1684,7 @@ function Library:CreateWindow(opts)
 
     local minBtn = MakeHeaderIconButton(2, "Accent", function()
         CloseOpenPopup()
+        if ttOuter then ttOuter.Visible = false end
         minimized = not minimized
         ReflowChrome()
     end)
@@ -1584,6 +1692,7 @@ function Library:CreateWindow(opts)
 
     local closeBtn = MakeHeaderIconButton(3, "Danger", function()
         CloseOpenPopup()
+        if ttOuter then ttOuter.Visible = false end
         main.Visible = false
         if not notifiedHideOnce then
             notifiedHideOnce = true
@@ -1900,9 +2009,11 @@ function Library:CreateWindow(opts)
 
     local notifyContainer = Create("Frame", {
         Name = "Notifications",
-        Size = UDim2.fromOffset(312, 460),
-        Position = UDim2.new(1, -326, 1, -474),
+        AnchorPoint = Vector2.new(1, 1),
+        Size = UDim2.new(0, 312, 1, -28),
+        Position = UDim2.new(1, -14, 1, -14),
         BackgroundTransparency = 1,
+        ClipsDescendants = false,
         ZIndex = 80,
         Parent = gui,
     }, {
@@ -1919,7 +2030,8 @@ function Library:CreateWindow(opts)
     --// Shared Tooltip
     --//=======================================================================
 
-    local ttOuter, ttInner = MakeDoubleBox({
+    local ttInner
+    ttOuter, ttInner = MakeDoubleBox({
         Visible = false,
         AutomaticSize = Enum.AutomaticSize.XY,
         Size = UDim2.fromOffset(0, 0),
@@ -1976,13 +2088,18 @@ function Library:CreateWindow(opts)
                 end
                 ttLabel.Text = text
                 ttOuter.Visible = true
-                local mPos = UserInputService:GetMouseLocation()
-                local vp = GetViewportSize()
-                local sz = ttOuter.AbsoluteSize
-                ttOuter.Position = UDim2.fromOffset(
-                    math.clamp(mPos.X + 14, 6, math.max(6, vp.X - sz.X - 6)),
-                    math.clamp(mPos.Y + 14, 6, math.max(6, vp.Y - sz.Y - 6))
-                )
+                local function PlaceTooltip()
+                    if tooltipToken ~= token or Library.Unloaded or not ttOuter.Visible then return end
+                    local mPos = UserInputService:GetMouseLocation()
+                    local vp = GetViewportSize()
+                    local sz = ttOuter.AbsoluteSize
+                    ttOuter.Position = UDim2.fromOffset(
+                        math.clamp(mPos.X + 14, 6, math.max(6, vp.X - sz.X - 6)),
+                        math.clamp(mPos.Y + 14, 6, math.max(6, vp.Y - sz.Y - 6))
+                    )
+                end
+                PlaceTooltip()
+                task.defer(PlaceTooltip)
             end)
         end)
         target.MouseLeave:Connect(function()
@@ -1996,13 +2113,16 @@ function Library:CreateWindow(opts)
     --//=======================================================================
 
     Connect(UserInputService.InputBegan, function(input, gpe)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.MouseButton2 then
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.MouseButton2
+            or input.UserInputType == Enum.UserInputType.Touch then
             if openPopupClose and Library._activePopupFrame then
-                local pos = UserInputService:GetMouseLocation()
-                local p = Library._activePopupFrame.AbsolutePosition
-                local s = Library._activePopupFrame.AbsoluteSize
-                local inside = pos.X >= p.X and pos.X <= (p.X + s.X) and pos.Y >= p.Y and pos.Y <= (p.Y + s.Y)
-                if not inside then
+                local pos = (input.UserInputType == Enum.UserInputType.Touch)
+                    and input.Position
+                    or UserInputService:GetMouseLocation()
+                local insidePopup = IsPointInGui(Library._activePopupFrame, pos)
+                local insideOwner = IsPointInGui(Library._activePopupOwner, pos)
+                if not insidePopup and not insideOwner then
                     CloseOpenPopup()
                 end
             end
@@ -2025,6 +2145,8 @@ function Library:CreateWindow(opts)
 
             -- Ctrl+F toggles Quick Search when window is visible
             if main.Visible and input.KeyCode == Enum.KeyCode.F then
+                local focused = UserInputService:GetFocusedTextBox()
+                if focused and focused ~= searchInput then return end
                 local ctrl = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
                 if ctrl then
                     SetSearchOpen(true)
@@ -2074,14 +2196,16 @@ function Library:CreateWindow(opts)
         if type(textOrOpts) == "table" then
             title = textOrOpts.Title
             body = tostring(textOrOpts.Text or textOrOpts.Description or "")
-            dur = tonumber(textOrOpts.Duration) or 3.5
+            dur = tonumber(textOrOpts.Duration)
             nType = string.lower(tostring(textOrOpts.Type or "info"))
         else
             title = nil
             body = tostring(textOrOpts or "")
-            dur = tonumber(duration) or 3.5
+            dur = tonumber(duration)
             nType = string.lower(tostring(kind or "info"))
         end
+        if dur == nil or dur ~= dur then dur = 3.5 end
+        dur = math.max(0.2, dur)
 
         local accentKey = "Accent"
         if nType == "success" then
@@ -2223,9 +2347,17 @@ function Library:CreateWindow(opts)
         task.delay(dur, Dismiss)
     end
 
+    local function SyncSettingsToggle(id, state)
+        local t = Library.Toggles[id]
+        if t and t.SetValueSilent then
+            t:SetValueSilent(state == true)
+        end
+    end
+
     function Library:SetWatermark(text)
         manualWatermarkText = tostring(text or "")
         wmText.Text = manualWatermarkText
+        SyncSettingsToggle("UI_WatermarkStats", false)
     end
 
     function Library:SetWatermarkStats(enabled)
@@ -2233,23 +2365,31 @@ function Library:CreateWindow(opts)
         if watermarkStatsEnabled then
             manualWatermarkText = nil
         end
+        SyncSettingsToggle("UI_WatermarkStats", watermarkStatsEnabled)
     end
 
     function Library:SetWatermarkVisible(v)
-        wmOuter.Visible = v == true
+        local vis = v == true
+        wmOuter.Visible = vis
+        SyncSettingsToggle("UI_ShowWatermark", vis)
     end
 
     function Library:SetKeybindListVisible(v)
-        kbOuter.Visible = v == true
+        local vis = v == true
+        kbOuter.Visible = vis
+        SyncSettingsToggle("UI_ShowKeybinds", vis)
     end
 
     function Library:SetTogglePillVisible(v)
-        pillOuter.Visible = v == true
+        local vis = v == true
+        pillOuter.Visible = vis
+        SyncSettingsToggle("UI_ShowTogglePill", vis)
     end
 
     function Library:SetBannerVisible(v)
         local canShow = (v == true) and hasBanner
         bannerEnabled = canShow
+        SyncSettingsToggle("UI_ShowBanner", canShow)
         ReflowChrome()
     end
 
@@ -2294,6 +2434,17 @@ function Library:CreateWindow(opts)
         end
         self._conns = {}
         self._imageTokens = {}
+        self.Registry = {}
+        self.FontRegistry = {}
+        self._accentGradients = {}
+        self.Toggles = {}
+        self.Options = {}
+        self.Flags = {}
+        self._onThemeChange = nil
+        self._activePopupFrame = nil
+        self._activePopupId = nil
+        self._activePopupOwner = nil
+        self._windowState = nil
         if gui and gui.Parent then gui:Destroy() end
     end
 
@@ -2330,7 +2481,7 @@ function Library:CreateWindow(opts)
                 window = {
                     pos = SerializeUDim2(main.Position),
                     size = {
-                        w = math.floor(main.AbsoluteSize.X + 0.5),
+                        w = math.floor(currentWidth + 0.5),
                         h = math.floor(expandedHeight + 0.5),
                     },
                 },
@@ -2394,13 +2545,12 @@ function Library:CreateWindow(opts)
                     self:ApplyFont(ui.font)
                 end
             end
-            if type(ui.accent) == "table" and ui.accent.r and ui.accent.g and ui.accent.b then
-                local ac = Color3.new(ui.accent.r, ui.accent.g, ui.accent.b)
+            local ac = ParseColorTable(ui.accent)
+            if ac then
                 if self.Options.UI_AccentColor and self.Options.UI_AccentColor.SetValue then
                     self.Options.UI_AccentColor:SetValue(ac, 0)
                 else
-                    self.Theme.Accent = ac
-                    self:ApplyTheme(self.Theme)
+                    self:SetAccent(ac)
                 end
             end
             if type(ui.toggleKey) == "string" then
@@ -2409,8 +2559,9 @@ function Library:CreateWindow(opts)
                     self.ToggleKey = kc
                     if self.Options.UI_MenuKeybind and self.Options.UI_MenuKeybind.SetValue then
                         self.Options.UI_MenuKeybind:SetValue({ kc, "Hold" })
+                    else
+                        RefreshFooter()
                     end
-                    RefreshFooter()
                 end
             end
             if ui.banner ~= nil then
@@ -2455,11 +2606,15 @@ function Library:CreateWindow(opts)
             end
             if type(ui.window) == "table" then
                 local vp = GetViewportSize()
-                if type(ui.window.size) == "table" and ui.window.size.w and ui.window.size.h then
-                    local nw = math.clamp(ui.window.size.w, 460, math.max(460, vp.X - 16))
-                    local nh = math.clamp(ui.window.size.h, 360, math.max(360, vp.Y - 16))
-                    expandedHeight = math.floor(nh + 0.5)
-                    main.Size = UDim2.fromOffset(math.floor(nw + 0.5), minimized and (GetHeaderHeight() + 4) or expandedHeight)
+                local minW, minH = GetMinWindowSize(vp)
+                if type(ui.window.size) == "table" then
+                    local wNum = tonumber(ui.window.size.w)
+                    local hNum = tonumber(ui.window.size.h)
+                    if wNum and hNum then
+                        currentWidth = math.floor(math.clamp(wNum, minW, math.max(minW, vp.X - 16)) + 0.5)
+                        expandedHeight = math.floor(math.clamp(hNum, minH, math.max(minH, vp.Y - 16)) + 0.5)
+                        main.Size = UDim2.fromOffset(currentWidth, minimized and (GetHeaderHeight() + 4) or expandedHeight)
+                    end
                 end
                 local mp = DeserializeUDim2Clamped(ui.window.pos, main)
                 if mp then main.Position = mp end
@@ -2479,15 +2634,22 @@ function Library:CreateWindow(opts)
                 local opt = self.Options[id]
                 if opt and opt.SetValue then
                     if type(val) == "table" and val.type == "color" then
-                        opt:SetValue(Color3.new(val.r, val.g, val.b), val.a or 0)
+                        local col = ParseColorTable(val)
+                        if col then
+                            local alpha = math.clamp(tonumber(val.a) or 0, 0, 1)
+                            opt:SetValue(col, alpha)
+                            applied += 1
+                        end
                     elseif type(val) == "table" and val.type == "multi" then
                         opt:SetValue(val.selected or {})
+                        applied += 1
                     elseif type(val) == "table" and val.type == "key" then
                         opt:SetValue({ val.key, val.mode })
+                        applied += 1
                     else
                         opt:SetValue(val)
+                        applied += 1
                     end
-                    applied += 1
                 end
             end
         end
@@ -2510,13 +2672,17 @@ function Library:CreateWindow(opts)
         if not ok or type(tbl) ~= "table" then
             return false, "Invalid config data"
         end
-        return true, self:ApplyConfigTable(tbl)
+        local okApply, res = pcall(function() return self:ApplyConfigTable(tbl) end)
+        if not okApply then
+            return false, "Failed to apply config"
+        end
+        return true, res
     end
 
     local function EnsureDir(folder)
         if type(makefolder) ~= "function" then return end
         local cur = ""
-        for part in string.gmatch(folder, "[^/]+") do
+        for part in string.gmatch(folder, "[^/\\]+") do
             cur = cur == "" and part or (cur .. "/" .. part)
             if type(isfolder) == "function" then
                 if not isfolder(cur) then pcall(makefolder, cur) end
@@ -2568,6 +2734,7 @@ function Library:CreateWindow(opts)
             EnsureDir(folder)
             local ok = pcall(writefile, folder .. "/" .. safe .. ".json", encoded)
             if ok then return true, "Saved to disk" end
+            return true, "Saved in session (disk write failed)"
         end
         return true, "Saved in session"
     end
@@ -2631,7 +2798,7 @@ function Library:CreateWindow(opts)
                 local ok, raw = pcall(readfile, p)
                 if ok and type(raw) == "string" then
                     local clean = SanitizeFileName(raw)
-                    if clean ~= "" then return clean end
+                    return clean ~= "" and clean or nil
                 end
             end
         end
@@ -3200,12 +3367,14 @@ function Library:CreateWindow(opts)
 
                     Library._activePopupFrame = popup
                     Library._activePopupId = "cp_" .. id
+                    Library._activePopupOwner = swOuter
                     openPopupClose = function()
                         activePopupSync = nil
                         if moveConn.Connected then moveConn:Disconnect() end
                         if upConn.Connected then upConn:Disconnect() end
                         Library._activePopupFrame = nil
                         Library._activePopupId = nil
+                        Library._activePopupOwner = nil
                         if popup and popup.Parent then popup:Destroy() end
                     end
                 end)
@@ -3220,6 +3389,11 @@ function Library:CreateWindow(opts)
                 local curKey = kOpts.Default or "None"
                 local curMode = kOpts.Mode or "Hold"
                 local toggledState = false
+                if kOpts.DefaultState ~= nil then
+                    toggledState = kOpts.DefaultState == true
+                elseif kOpts.SyncToggleState ~= false and targetApi.Type == "Toggle" and curMode == "Toggle" then
+                    toggledState = targetApi.Value == true
+                end
                 local heldState = false
                 local listening = false
                 local callbacks = {}
@@ -3318,12 +3492,21 @@ function Library:CreateWindow(opts)
                     table.insert(callbacks, fn)
                 end
 
+                function obj:SetState(state)
+                    toggledState = state == true
+                    UpdateKeybindDisplay()
+                end
+
                 function obj:SetValue(pair)
+                    local prevKey, prevMode = curKey, curMode
                     if type(pair) == "table" then
                         curKey = pair[1] or "None"
                         curMode = pair[2] or curMode
                     elseif pair ~= nil then
                         curKey = pair
+                    end
+                    if curKey ~= prevKey or curMode ~= prevMode then
+                        heldState = false
                     end
                     obj.Value = curKey
                     obj.KeyName = FormatKeyName(curKey)
@@ -3332,6 +3515,7 @@ function Library:CreateWindow(opts)
                     Library.Flags[id] = curKey
                     UpdateKeybindDisplay()
                     if kOpts.BindChanged then kOpts.BindChanged(curKey) end
+                    if curMode ~= prevMode and kOpts.ModeChanged then kOpts.ModeChanged(curMode) end
                     for _, fn in ipairs(callbacks) do fn(curKey, curMode) end
                 end
 
@@ -3416,18 +3600,22 @@ function Library:CreateWindow(opts)
                         end)
                         mb.MouseButton1Click:Connect(function()
                             curMode = mName
+                            heldState = false
                             obj.Mode = mName
                             UpdateKeybindDisplay()
                             if kOpts.ModeChanged then kOpts.ModeChanged(mName) end
+                            for _, fn in ipairs(callbacks) do fn(curKey, curMode) end
                             CloseOpenPopup()
                         end)
                     end
 
                     Library._activePopupFrame = popup
                     Library._activePopupId = "km_" .. id
+                    Library._activePopupOwner = badgeOuter
                     openPopupClose = function()
                         Library._activePopupFrame = nil
                         Library._activePopupId = nil
+                        Library._activePopupOwner = nil
                         if popup and popup.Parent then popup:Destroy() end
                     end
                 end)
@@ -3435,8 +3623,15 @@ function Library:CreateWindow(opts)
                 Connect(UserInputService.InputBegan, function(input, gpe)
                     if listening then
                         local newKey = nil
+                        local isEscapeCancel = false
                         if input.UserInputType == Enum.UserInputType.Keyboard then
-                            if input.KeyCode == Enum.KeyCode.Escape or input.KeyCode == Enum.KeyCode.Backspace then
+                            if input.KeyCode == Enum.KeyCode.Escape then
+                                if kOpts.KeyboardOnly then
+                                    isEscapeCancel = true
+                                else
+                                    newKey = "None"
+                                end
+                            elseif input.KeyCode == Enum.KeyCode.Backspace then
                                 newKey = "None"
                             else
                                 newKey = input.KeyCode
@@ -3447,6 +3642,13 @@ function Library:CreateWindow(opts)
                             newKey = "MB2"
                         elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
                             newKey = "MB3"
+                        end
+                        if isEscapeCancel then
+                            listening = false
+                            task.defer(function() Library._listeningKey = false end)
+                            badgeOuter.BackgroundColor3 = Library.Theme.Border
+                            badge.Text = obj.KeyName
+                            return
                         end
                         if newKey then
                             listening = false
@@ -3645,13 +3847,20 @@ function Library:CreateWindow(opts)
                 RenderToggle()
             end
 
-            function obj:SetValue(v)
+            function obj:SetValueSilent(v)
                 curState = v == true
                 obj.Value = curState
                 Library.Flags[id] = curState
                 RenderToggle()
-                if tOpts.Callback then tOpts.Callback(curState) end
-                for _, fn in ipairs(callbacks) do fn(curState) end
+            end
+
+            function obj:SetValue(v)
+                local prev = curState
+                obj:SetValueSilent(v)
+                if prev ~= curState then
+                    if tOpts.Callback then tOpts.Callback(curState) end
+                    for _, fn in ipairs(callbacks) do fn(curState) end
+                end
             end
 
             function obj:OnChanged(fn)
@@ -3799,6 +4008,10 @@ function Library:CreateWindow(opts)
             function obj:SetDisabled(state)
                 disabled = state == true
                 obj.Disabled = disabled
+                if disabled then
+                    dragging = false
+                    editBox.Visible = false
+                end
                 RenderSlider()
             end
 
@@ -3811,11 +4024,13 @@ function Library:CreateWindow(opts)
 
             function obj:SetValue(v)
                 local prev = curVal
-                curVal = Round(math.clamp(tonumber(v) or minVal, minVal, maxVal), rounding)
+                local num = tonumber(v)
+                if num == nil or num ~= num then num = minVal end
+                curVal = Round(math.clamp(num, minVal, maxVal), rounding)
                 obj.Value = curVal
                 Library.Flags[id] = curVal
                 RenderSlider()
-                if prev ~= curVal or v == curVal then
+                if prev ~= curVal then
                     if sOpts.Callback then sOpts.Callback(curVal) end
                     for _, fn in ipairs(callbacks) do fn(curVal) end
                 end
@@ -3846,7 +4061,7 @@ function Library:CreateWindow(opts)
                     obj:SetValue(dragStartVal)
                     local ec
                     ec = input.Changed:Connect(function()
-                        if input.UserInputState == Enum.UserInputState.End then
+                        if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
                             dragging = false
                             RenderSlider()
                             if ec then ec:Disconnect() end
@@ -4033,7 +4248,28 @@ function Library:CreateWindow(opts)
             function obj:SetValues(newValues)
                 values = newValues or {}
                 obj.Values = values
-                if not multi and curVal ~= nil then
+                if Library._activePopupId == ("dd_" .. id) then
+                    CloseOpenPopup()
+                end
+                if multi then
+                    local allowed = {}
+                    for _, v in ipairs(values) do
+                        allowed[v] = true
+                    end
+                    local pruned = false
+                    local nextSel = {}
+                    for k, v in pairs(curVal or {}) do
+                        if v and allowed[k] then
+                            nextSel[k] = true
+                        elseif v then
+                            pruned = true
+                        end
+                    end
+                    if pruned then
+                        obj:SetValue(nextSel)
+                        return
+                    end
+                elseif curVal ~= nil then
                     local found = false
                     for _, v in ipairs(values) do
                         if v == curVal then found = true break end
@@ -4300,22 +4536,44 @@ function Library:CreateWindow(opts)
                     end)
                 end
 
+                local emptyLbl = Create("TextLabel", {
+                    Visible = (#values == 0),
+                    Size = UDim2.new(1, 0, 0, 20),
+                    BackgroundTransparency = 1,
+                    TextSize = 11,
+                    TextXAlignment = Enum.TextXAlignment.Center,
+                    Text = (#values == 0) and "No options" or "No matches",
+                    LayoutOrder = 99999,
+                    ZIndex = 72,
+                    Parent = scroll,
+                })
+                RegisterTheme(emptyLbl, "TextColor3", "MutedText")
+                RegisterFont(emptyLbl, true)
+
                 if filterBox then
                     filterBox:GetPropertyChangedSignal("Text"):Connect(function()
                         local q = string.lower(filterBox.Text)
+                        local anyShown = false
                         for _, w in ipairs(itemWidgets) do
-                            w.Row.Visible = (q == "") or (string.find(w.Key, q, 1, true) ~= nil)
+                            local show = (q == "") or (string.find(w.Key, q, 1, true) ~= nil)
+                            w.Row.Visible = show
+                            if show then anyShown = true end
                         end
+                        emptyLbl.Text = (#values == 0) and "No options" or "No matches"
+                        emptyLbl.Visible = not anyShown
+                        scroll.CanvasPosition = Vector2.zero
                     end)
                 end
 
                 Library._activePopupFrame = popup
                 Library._activePopupId = "dd_" .. id
+                Library._activePopupOwner = ddOuter
                 openPopupClose = function()
                     ddOuter.BackgroundColor3 = Library.Theme.Border
                     chevron:SetDirection("down")
                     Library._activePopupFrame = nil
                     Library._activePopupId = nil
+                    Library._activePopupOwner = nil
                     if popup and popup.Parent then popup:Destroy() end
                 end
             end)
@@ -4411,6 +4669,9 @@ function Library:CreateWindow(opts)
             local updatingText = false
             function obj:SetValue(v, silent)
                 local nextStr = tostring(v or "")
+                if numeric then
+                    nextStr = SanitizeNumeric(nextStr)
+                end
                 if maxLen and #nextStr > maxLen then
                     nextStr = string.sub(nextStr, 1, maxLen)
                 end
@@ -4454,7 +4715,7 @@ function Library:CreateWindow(opts)
                 if updatingText then return end
                 local raw = tb.Text
                 if numeric then
-                    local clean = string.gsub(raw, "[^%d%.%-]", "")
+                    local clean = SanitizeNumeric(raw)
                     if clean ~= raw then
                         updatingText = true
                         tb.Text = clean
@@ -4624,6 +4885,8 @@ function Library:CreateWindow(opts)
                     Outer = bOuter,
                     Refresh = RenderBtn,
                     Btn = b,
+                    Cfg = cfg,
+                    Index = #buttons + 1,
                     SetDisabled = function(state)
                         disabled = state == true
                         RenderBtn()
@@ -4647,12 +4910,28 @@ function Library:CreateWindow(opts)
                 table.insert(tabCtx.SearchItems, searchEntry)
             end
 
-            local btnApi = {}
+            local btnApi = { Buttons = buttons }
+            local function SetRecText(rec, newText)
+                if not rec then return end
+                local s = tostring(newText)
+                rec.Cfg.Text = s
+                rec.Btn.Text = s
+                searchParts[rec.Index] = s
+                if searchEntry then
+                    searchEntry.Key = string.lower(table.concat(searchParts, " "))
+                end
+            end
             function btnApi:SetText(newText)
-                firstRec.Btn.Text = tostring(newText)
+                SetRecText(firstRec, newText)
             end
             function btnApi:SetDisabled(state)
                 firstRec.SetDisabled(state)
+            end
+            function btnApi:SetButtonText(idx, newText)
+                SetRecText(buttons[idx], newText)
+            end
+            function btnApi:SetButtonDisabled(idx, state)
+                if buttons[idx] then buttons[idx].SetDisabled(state) end
             end
             function btnApi:AddButton(subOptsOrText, subFn)
                 local subOpts = type(subOptsOrText) == "table" and subOptsOrText or { Text = subOptsOrText, Func = subFn }
@@ -4680,14 +4959,17 @@ function Library:CreateWindow(opts)
 
             local depSection = AttachElementMethods(depFrame, tabCtx, groupCtx, true)
             local rules = {}
+            local ruleGen = 0
 
             function depSection:Check(searching)
                 if searching then
                     local anyVisible = false
-                    for _, child in ipairs(depFrame:GetChildren()) do
-                        if child:IsA("GuiObject") and child.Visible then
-                            anyVisible = true
-                            break
+                    if tabCtx then
+                        for _, item in ipairs(tabCtx.SearchItems) do
+                            if item.SearchMatch and item.Row and item.Row.Parent and item.Row:IsDescendantOf(depFrame) then
+                                anyVisible = true
+                                break
+                            end
                         end
                     end
                     depFrame.Visible = anyVisible
@@ -4700,7 +4982,12 @@ function Library:CreateWindow(opts)
                         allPass = false
                         break
                     end
-                    local val = (target.GetValue and target:GetValue()) or target.Value
+                    local val
+                    if target.GetValue then
+                        val = target:GetValue()
+                    else
+                        val = target.Value
+                    end
                     if type(expected) == "function" then
                         if not expected(val) then
                             allPass = false
@@ -4721,10 +5008,13 @@ function Library:CreateWindow(opts)
 
             function depSection:SetupDependencies(deps)
                 rules = deps or {}
+                ruleGen += 1
+                local myGen = ruleGen
                 for _, rule in ipairs(rules) do
                     local target = rule[1]
                     if target and target.OnChanged then
                         target:OnChanged(function()
+                            if ruleGen ~= myGen then return end
                             local q = string.gsub(searchInput.Text, "^%s*(.-)%s*$", "%1")
                             depSection:Check(q ~= "")
                         end)
@@ -4899,7 +5189,10 @@ function Library:CreateWindow(opts)
                 Create("UIPadding", { PaddingTop = UDim.new(0, 1), PaddingLeft = UDim.new(0, 1), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 6) }),
             })
             RegisterTheme(col, "ScrollBarImageColor3", "Accent")
-            col:GetPropertyChangedSignal("CanvasPosition"):Connect(CloseOpenPopup)
+            col:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+                CloseOpenPopup()
+                if ttOuter then ttOuter.Visible = false end
+            end)
             return col
         end
 
@@ -5144,16 +5437,34 @@ function Library:CreateWindow(opts)
                 Parent = boxInner,
             })
 
-            local groupCtx = {
+            local Tabbox = { _tabs = {}, _active = nil }
+            table.insert(Window._tabboxes, Tabbox)
+
+            local groupCtx
+            groupCtx = {
                 Outer = boxOuter,
                 KeepVisibleOnSearch = true,
                 ForceExpandForSearch = function() end,
                 RestoreCollapse = function() end,
+                FocusSearchMatch = function()
+                    if Tabbox._active then
+                        for _, item in ipairs(tabCtx.SearchItems) do
+                            if item.Group == groupCtx and item.SearchMatch and item.Row and item.Row:IsDescendantOf(Tabbox._active.Body) then
+                                return
+                            end
+                        end
+                    end
+                    for _, entry in ipairs(Tabbox._tabs) do
+                        for _, item in ipairs(tabCtx.SearchItems) do
+                            if item.Group == groupCtx and item.SearchMatch and item.Row and item.Row:IsDescendantOf(entry.Body) then
+                                if entry.Select then entry.Select() end
+                                return
+                            end
+                        end
+                    end
+                end,
             }
             table.insert(tabCtx.Groups, groupCtx)
-
-            local Tabbox = { _tabs = {}, _active = nil }
-            table.insert(Window._tabboxes, Tabbox)
 
             local function ResizeButtons()
                 local n = #Tabbox._tabs
@@ -5261,10 +5572,11 @@ function Library:CreateWindow(opts)
                         subBtn.TextColor3 = Library.Theme.MutedText
                     end
                 end)
+                entry.Select = SelectSub
                 subBtn.MouseButton1Click:Connect(SelectSub)
                 if not Tabbox._active then SelectSub() end
 
-                return AttachElementMethods(subBody, tabCtx, groupCtx, false)
+                return AttachElementMethods(subBody, tabCtx, groupCtx, true)
             end
 
             return Tabbox
@@ -5364,8 +5676,7 @@ function Library:CreateWindow(opts)
             Title = "Accent Color",
             IgnoreConfig = true,
             Callback = function(col)
-                Library.Theme.Accent = col
-                Library:ApplyTheme(Library.Theme)
+                Library:SetAccent(col)
             end,
         })
         accentPicker = Library.Options.UI_AccentColor
